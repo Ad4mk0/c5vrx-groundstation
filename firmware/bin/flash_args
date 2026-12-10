@@ -1,0 +1,4 @@
+--flash-mode dio --flash-freq 80m --flash-size 8MB
+0x2000 bootloader.bin
+0x8000 partition-table.bin
+0x10000 c5vrx5.bin

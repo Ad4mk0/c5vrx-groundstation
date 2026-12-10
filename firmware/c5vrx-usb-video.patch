@@ -1,0 +1,910 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 0f16895..1561620 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -6,6 +6,8 @@ idf_component_register(
+         # Sync flywheel (menu FLYWHEEL / console U, default ON): native
+         # comparator observer, common edge clock, conditional DAC-OE output.
+         "sync_output_probe.c" "sync_edge_clock.c" "sync_live_gate.c" "sync_live_output.c"
++        # USB video (console V/B): CPU rows from the raw ring to the USB port.
++        "usb_video.c" "vidcap.c" "vstream.c"
+     INCLUDE_DIRS "."
+     REQUIRES esp_wifi esp_phy nvs_flash esp_event esp_netif esp_driver_parlio
+              esp_driver_gpio esp_driver_bitscrambler esp_driver_usb_serial_jtag
+@@ -18,6 +20,8 @@ target_bitscrambler_add_src("u85q_lp_flag.bsasm")
+ # The sync observer/output and the AFC decoder (which shares the CPU with the
+ # sync alarms) must not inherit the application's debug-oriented -Og.
+ set_source_files_properties(control.c sync_output_probe.c sync_live_gate.c sync_live_output.c PROPERTIES COMPILE_OPTIONS "-O2")
++# The USB video demodulator runs per pixel on the CPU.
++set_source_files_properties(vidcap.c vstream.c usb_video.c PROPERTIES COMPILE_OPTIONS "-O2")
+ 
+ # Firmware identity in every log (FIRMWARE line, fw= fields): CI passes the
+ # exact head commit; local builds ask git at configure time and mark a dirty
+diff --git a/main/console.c b/main/console.c
+index 7ed68d3..d5b7838 100644
+--- a/main/console.c
++++ b/main/console.c
+@@ -51,6 +51,7 @@ static void status(void)
+     calibration_print();
+     transport_print();
+     transport_sync_live_print();
++    usb_video_print();
+ }
+ 
+ /* 8190 contiguous IQ bytes as hex lines (tools/capture_iq_snapshot.py). */
+@@ -103,6 +104,7 @@ static void help(void)
+            "  N bench: noise floor with the video output on vs off (VTX off; video stops ~0.3 s x4),\n"
+            "  O LP policy: RESCUE by C/N benefit (default) <-> GAIN (G70/G65, earlier rule) (saved),\n"
+            "  Z DAC self-test (bench: test pattern, then one flat level per pin for a multimeter),\n"
++           "  V USB video on/off (binary rows for host/c5vrx_usbcam.py), B USB video 8-bit <-> 4-bit,\n"
+            "  ` reboot to USB download (flashing)\n");
+ }
+ 
+@@ -150,6 +152,8 @@ static void console_task(void *arg)
+             case 'N': self_noise_request(); break;
+             case 'Y': case 'W': case 'X': flightlog_console((char)c); break;
+             case 'h': case '?': help(); break;
++            case 'V': usb_video_toggle(); break;
++            case 'B': usb_video_toggle_depth(); break;
+             case 'o': case 'e': case 'v': case 'n': case 'x': case 'c': case 'b': case 's': case 'K': case 'k': case 'j': case 'P': case 'g': case 'A': case 'U': case 'G': case 'Q': case 'Z': case 'H': case 'O': {
+                 int command = c;
+                 if (s_commands) (void)xQueueSend(s_commands, &command, 0);
+@@ -175,5 +179,6 @@ void console_start(void)
+     ESP_ERROR_CHECK(xTaskCreate(console_task, "console", 6144, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+     ESP_ERROR_CHECK(xTaskCreate(usb_reader_task, "usb_reader", 3072, NULL, 10, NULL) == pdPASS ? ESP_OK :
+                     ESP_ERR_NO_MEM);
++    usb_video_start();
+ }
+ 
+diff --git a/main/receiver.h b/main/receiver.h
+index f3c663b..c87a024 100644
+--- a/main/receiver.h
++++ b/main/receiver.h
+@@ -290,6 +290,12 @@ bool blob_store(const char *key, const void *data, size_t size);
+ 
+ /* ---- console.c ---- */
+ void console_start(void);
++
++/* ---- usb_video.c ---- */
++void usb_video_start(void);
++void usb_video_toggle(void);        /* console V */
++void usb_video_toggle_depth(void);  /* console B: 8-bit <-> 4-bit pixels */
++void usb_video_print(void);
+ const char *firmware_id(void);   /* "<version>+<commit 12>", the fw= field of log lines */
+ void firmware_print(void);       /* FIRMWARE line: version, full commit, ELF SHA-256, build time */
+ 
+diff --git a/main/usb_video.c b/main/usb_video.c
+new file mode 100644
+index 0000000..235fddd
+--- /dev/null
++++ b/main/usb_video.c
+@@ -0,0 +1,160 @@
++/* C5VRX USB video: greyscale rows over the USB Serial/JTAG port.
++ *
++ * The receiver path (MODEM_DIAG -> PARLIO RX ring -> U85Q -> DAC) is not
++ * touched. A lowest-priority task reads the raw IQ ring behind the RX DMA,
++ * demodulates rows on the CPU (vidcap.c) and feeds them to the USB FIFO
++ * (vstream.c); the PC rebuilds the picture (host/c5vrx_usbcam.py) and
++ * writes it to a v4l2loopback /dev/videoN.
++ *
++ * Console: V stream on/off, B 8-bit <-> 4-bit pixels (restarts the stream). */
++#include "receiver.h"
++#include <stdio.h>
++#include "esp_heap_caps.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "hal/usb_serial_jtag_ll.h"
++#include "soc/ahb_dma_struct.h"
++#include "vstream.h"
++
++#define USBV_SLOTS 12                    /* queued rows: 12 x 332 B */
++#define USBV_STALL_US 5000               /* no DMA progress: transport stopped */
++#define USBV_YIELD_US 20000              /* let lower tasks and IDLE run (1 tick) */
++
++static volatile bool s_on, s_four, s_restart;
++static TaskHandle_t s_task;
++static vs_t *s_vs;
++
++/* Absolute RX byte count from the active ring descriptor. The descriptor
++ * only gives the position modulo the ring, so the absolute value is the one
++ * nearest to the timer estimate (40 bytes per us): a gap longer than the
++ * ring (task preempted, 1-tick yield) cannot slip a whole ring. */
++static uint32_t s_abs;
++static int64_t s_abs_us, s_moved_us;
++
++static uint32_t usbv_write_pos(void *ctx)
++{
++    (void)ctx;
++    int64_t now = esp_timer_get_time();
++    if (s_rx_dma_ch < 0 || s_rx_node_count < 4) return s_abs;
++    int k = ring_node_index(AHB_DMA.channel[s_rx_dma_ch].in.in_dscr_bf0.val);
++    if (k < 0) return s_abs;
++    uint32_t off = (uint32_t)(s_rx_nodes[k].buffer - s_raw_ring);
++    uint32_t est = s_abs + (uint32_t)((now - s_abs_us) * (IQ_RATE_HZ / 1000000u));
++    uint32_t delta = (off - est) & (RAW_RING_BYTES - 1u);
++    uint32_t abs = delta > RAW_RING_BYTES / 2u ? est + delta - RAW_RING_BYTES : est + delta;
++    if ((int32_t)(abs - s_abs) <= 0) {
++        abs = s_abs;                         /* never backwards */
++    } else {
++        s_moved_us = now;
++    }
++    s_abs = abs;
++    s_abs_us = now;
++    return abs;
++}
++
++static bool usbv_idle(void *ctx)
++{
++    (void)ctx;
++    return s_on && !s_restart && esp_timer_get_time() - s_moved_us < USBV_STALL_US;
++}
++
++/* Non-blocking: whatever fits in the 64-byte FIFO now. Console printf from
++ * other tasks may land between our chunks; the PC drops packets whose CRC
++ * fails and prints the text. */
++static size_t usbv_sink(void *ctx, const uint8_t *buf, size_t len)
++{
++    (void)ctx;
++    if (!usb_serial_jtag_ll_txfifo_writable()) return 0;
++    uint32_t n = usb_serial_jtag_ll_write_txfifo(buf, (uint32_t)len);
++    usb_serial_jtag_ll_txfifo_flush();
++    return n;
++}
++
++static void usbv_task(void *arg)
++{
++    (void)arg;
++    vc_init();
++    for (;;) {
++        if (!s_on) {
++            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++            continue;
++        }
++        vc_config_t cfg;
++        vc_default_config(&cfg);
++        bool four = s_four;
++        size_t bytes = vs_memory(&cfg, USBV_SLOTS);
++        void *mem = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++        vs_t *vs = heap_caps_malloc(sizeof(*vs), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++        if (!mem || !vs) {
++            printf("USBVIDEO refused memory need=%u free=%u\n", (unsigned)(bytes + sizeof(*vs)),
++                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
++            heap_caps_free(mem);
++            heap_caps_free(vs);
++            s_on = false;
++            continue;
++        }
++        const vc_source_t src = { .ring = s_raw_ring, .mask = RAW_RING_BYTES - 1u,
++                                  .safe_bytes = RAW_RING_BYTES - 3u * CONTROL_BYTES,
++                                  .write_pos = usbv_write_pos, .idle = usbv_idle };
++        s_abs_us = s_moved_us = esp_timer_get_time();
++        vs_init(vs, &src, &cfg, (vs_sink_t){ usbv_sink, NULL }, four, mem, USBV_SLOTS);
++        s_vs = vs;
++        s_restart = false;
++        printf("USBVIDEO on %ux%u/%u %s\n", cfg.width, cfg.height_pal, cfg.height_ntsc, four ? "4bit" : "8bit");
++        int64_t yielded = esp_timer_get_time();
++        while (s_on && !s_restart) {
++            int r = vs_step(vs);
++            int64_t now = esp_timer_get_time();
++            if (r < 0 && r != VC_NO_ROW) {
++                /* No signal, transport stopped (menu, calibration) or relock. */
++                vTaskDelay(pdMS_TO_TICKS(5));
++                yielded = now;
++            } else if (now - yielded > USBV_YIELD_US) {
++                vTaskDelay(1);
++                yielded = esp_timer_get_time();
++            }
++        }
++        s_vs = NULL;
++        vTaskDelay(pdMS_TO_TICKS(20));        /* let the FIFO drain before text */
++        printf("USBVIDEO off frames=%lu packets=%lu kB=%lu\n", (unsigned long)vs->frames,
++               (unsigned long)vs->packets, (unsigned long)(vs->bytes / 1000u));
++        heap_caps_free(mem);
++        heap_caps_free(vs);
++    }
++}
++
++void usb_video_toggle(void)
++{
++    s_on = !s_on;
++    if (s_on && s_task) xTaskNotifyGive(s_task);
++}
++
++void usb_video_toggle_depth(void)
++{
++    s_four = !s_four;
++    if (s_on) s_restart = true;
++    else printf("USBVIDEO depth=%s (V to start)\n", s_four ? "4bit" : "8bit");
++}
++
++void usb_video_print(void)
++{
++    vs_t *vs = s_vs;
++    if (!vs) { printf("USBVIDEO off depth=%s\n", s_four ? "4bit" : "8bit"); return; }
++    const vc_counters_t *n = &vs->trk.n;
++    printf("USBVIDEO on std=%s depth=%s frames=%lu packets=%lu kB=%lu lines=%lu rows=%lu coasted=%lu "
++           "misses=%lu fields=%lu locks=%lu lost=%lu overruns=%lu row_cost=%lu sync_q8=%ld blank_q8=%ld\n",
++           vs->trk.std == VC_STD_PAL ? "PAL" : vs->trk.std == VC_STD_NTSC ? "NTSC" : "?", s_four ? "4bit" : "8bit",
++           (unsigned long)vs->frames, (unsigned long)vs->packets, (unsigned long)(vs->bytes / 1000u),
++           (unsigned long)n->lines, (unsigned long)n->rows, (unsigned long)n->coasted,
++           (unsigned long)n->edge_misses, (unsigned long)n->fields, (unsigned long)n->locks,
++           (unsigned long)n->lost, (unsigned long)n->overruns, (unsigned long)vs->trk.row_cost,
++           (long)vs->trk.sync_q8, (long)vs->trk.blank_q8);
++}
++
++void usb_video_start(void)
++{
++    /* Priority 1: below every receiver task; it only uses spare CPU. */
++    ESP_ERROR_CHECK(xTaskCreate(usbv_task, "usb_video", 5120, NULL, 1, &s_task) == pdPASS ? ESP_OK :
++                    ESP_ERR_NO_MEM);
++}
+diff --git a/main/vidcap.c b/main/vidcap.c
+new file mode 100644
+index 0000000..44d35a1
+--- /dev/null
++++ b/main/vidcap.c
+@@ -0,0 +1,298 @@
++/* vidcap: CPU video rows from the C5VRX raw IQ ring. See vidcap.h. */
++#include "vidcap.h"
++#include <math.h>
++#include <string.h>
++
++#define PAIR_LIMIT 56            /* clamp per-pair step: |f| <= 8.75 MHz (FM clicks) */
++#define EDGE_L 32                /* edge filter arm, pairs (1.6 us; front porch is 1.5-1.65 us) */
++#define TRACK_HALF 12            /* tracking window, pairs each side (+-0.6 us) */
++#define ACQ_HALF 24
++#define SYNC_OFF 24              /* sync level window, samples after the edge */
++#define SYNC_PAIRS 32            /* inside an equalising pulse too (2.35 us) */
++#define BLANK_OFF 200            /* back porch window (burst averages out in FM) */
++#define BLANK_PAIRS 80
++#define MID_OFF 600              /* 15..18 us: inside a broad pulse, picture otherwise */
++#define MID_PAIRS 64
++#define MAX_MISSES 40
++#define LINE_MAX 2600u
++#define PERIOD_MIN (2500u << 8)
++#define PERIOD_MAX (LINE_MAX << 8)
++#define PERIOD_SPLIT (2551u << 8) /* NTSC 2542.2, PAL 2560.0 samples */
++#define MAX_COAST 3000u          /* lines; beyond that relock instead */
++
++volatile uint32_t vc_lookups;
++
++static uint8_t s_phase[256];     /* phase of an I/Q byte, 256 = 2 pi */
++static int8_t s_step[256];       /* wrapped phase difference -> clamped step */
++
++void vc_default_config(vc_config_t *cfg)
++{
++    cfg->width = 320;
++    cfg->height_pal = 288;
++    cfg->height_ntsc = 240;
++    cfg->skip_pal = 19;
++    cfg->skip_ntsc = 13;
++    cfg->avg = 4;
++}
++
++void vc_init(void)
++{
++    for (int b = 0; b < 256; ++b) {
++        /* Nibbles are two's complement and floor-quantised: centre +0.5. */
++        float i = (float)(((b >> 4) ^ 8) - 8) + .5f, q = (float)(((b & 15) ^ 8) - 8) + .5f;
++        s_phase[b] = (uint8_t)((int)lrintf(atan2f(q, i) * (128.f / 3.14159265f)) & 255);
++        int v = (int8_t)(uint8_t)b;
++        s_step[b] = (int8_t)(v > PAIR_LIMIT ? PAIR_LIMIT : v < -PAIR_LIMIT ? -PAIR_LIMIT : v);
++    }
++}
++
++static inline int32_t pair_step(const uint8_t *r, uint32_t m, uint32_t p)
++{
++    uint32_t w = *(const uint16_t *)(r + (p & m));
++    return s_step[(uint8_t)(s_phase[w >> 8] - s_phase[w & 255u])];
++}
++
++/* Sum of n pair steps starting at even absolute position p. */
++static int32_t psum(const vc_tracker_t *t, uint32_t p, int n)
++{
++    const uint8_t *r = t->src->ring;
++    const uint32_t m = t->src->mask;
++    int32_t s = 0;
++    for (int k = 0; k < n; ++k, p += 2u) s += pair_step(r, m, p);
++    vc_lookups += (uint32_t)n;
++    return s;
++}
++
++static int need(const vc_tracker_t *t, uint32_t end, uint32_t oldest)
++{
++    const vc_source_t *s = t->src;
++    uint32_t w;
++    while ((int32_t)((w = s->write_pos(s->ctx)) - end) < 0)
++        if (!s->idle(s->ctx)) return VC_ERR_STALLED;
++    return w - oldest > s->safe_bytes ? VC_ERR_OVERRUN : 0;
++}
++
++/* Falling sync edge near centre: maximise level(before) - level(after),
++ * each over EDGE_L pairs, with before-arm pairs capped at clamp (blank) so
++ * the end of a bright line (picture -> front porch) cannot win.
++ * Returns the edge, *strength in pair-step sums. */
++static uint32_t edge_find(const vc_tracker_t *t, uint32_t centre, int half, int32_t clamp, int32_t *strength)
++{
++    enum { MAXN = 2 * ACQ_HALF + 2 * EDGE_L + 2 };
++    int32_t cum[MAXN], cap[MAXN];
++    int n = 2 * half + 2 * EDGE_L + 1;
++    uint32_t base = (centre & ~1u) - 2u * (uint32_t)(half + EDGE_L);
++    const uint8_t *r = t->src->ring;
++    const uint32_t m = t->src->mask;
++    int32_t s = 0, sc = 0;
++    cum[0] = cap[0] = 0;
++    for (int k = 0; k < n; ++k) {
++        int32_t v = pair_step(r, m, base + 2u * (uint32_t)k);
++        s += v;
++        sc += v < clamp ? v : clamp;
++        cum[k + 1] = s;
++        cap[k + 1] = sc;
++    }
++    vc_lookups += (uint32_t)n;
++    int32_t best = INT32_MIN;
++    int bj = EDGE_L;
++    for (int j = EDGE_L; j <= EDGE_L + 2 * half; ++j) {
++        int32_t f = (cap[j] - cap[j - EDGE_L]) - (cum[j + EDGE_L] - cum[j]);
++        if (f > best) { best = f; bj = j; }
++    }
++    *strength = best;
++    return base + 2u * (uint32_t)bj;
++}
++
++/* Find H sync from p: lowest 4.8 us window over two lines, confirmed by
++ * edges one and two lines later. */
++static bool acquire(vc_tracker_t *t, uint32_t p)
++{
++    /* Cells are 8 pairs apart; half of each is read, enough to find sync. */
++    enum { CELL = 8, READ = 4, CELLS = 2 * LINE_MAX / (2 * CELL), WIN = 12 };
++    enum { EDGE_SPAN = 2u * (ACQ_HALF + EDGE_L) + 2u };
++    int32_t cell[CELLS];
++    p &= ~1u;
++    if (need(t, p + CELLS * CELL * 2u, p) != 0) return false;
++    for (int k = 0; k < CELLS; ++k) cell[k] = psum(t, p + (uint32_t)k * CELL * 2u, READ);
++    int32_t run = 0, best = INT32_MAX;
++    int bk = 0;
++    for (int k = 0; k < CELLS; ++k) {
++        run += cell[k];
++        if (k >= WIN) run -= cell[k - WIN];
++        if (k >= WIN - 1 && run < best) { best = run; bk = k - WIN + 1; }
++    }
++    /* Blank estimate for the edge clamp: the 20th percentile cell. Sync
++     * is ~7 % of a line, porches ~10 %, picture sits at or above blank. */
++    uint16_t hist[2 * PAIR_LIMIT + 1] = {0};
++    for (int k = 0; k < CELLS; ++k) ++hist[cell[k] / READ + PAIR_LIMIT];
++    int32_t clamp = -PAIR_LIMIT;
++    for (unsigned acc = 0; clamp < PAIR_LIMIT && (acc += hist[clamp + PAIR_LIMIT]) < CELLS / 5u; ++clamp) {}
++    /* Sync sits ~12 steps per pair below blank (-2.9 vs -1 MHz). */
++    int32_t s1, s2, s3;
++    uint32_t c1 = p + (uint32_t)bk * CELL * 2u;
++    if (need(t, c1 + EDGE_SPAN, c1 - EDGE_SPAN) != 0) return false;
++    uint32_t e1 = edge_find(t, c1, ACQ_HALF, clamp, &s1);
++    if (s1 < EDGE_L * 4) return false;
++    if (need(t, e1 + 2551u + EDGE_SPAN, e1 + 2551u - EDGE_SPAN) != 0) return false;
++    uint32_t e2 = edge_find(t, e1 + 2551u, ACQ_HALF, clamp, &s2);
++    int32_t d = (int32_t)(e2 - e1);
++    if (s2 < EDGE_L * 4 || d < 2500 || d > (int32_t)LINE_MAX) return false;
++    if (need(t, e2 + (uint32_t)d + EDGE_SPAN + BLANK_OFF + 2u * BLANK_PAIRS, e2 + (uint32_t)d - EDGE_SPAN) != 0)
++        return false;
++    uint32_t e3 = edge_find(t, e2 + (uint32_t)d, ACQ_HALF / 2, clamp, &s3);
++    int32_t d2 = (int32_t)(e3 - e2);
++    if (s3 < EDGE_L * 4 || d2 - d > 6 || d - d2 > 6) return false;
++    t->edge = t->at = e3;
++    t->frac_q8 = 0;
++    t->period_q8 = (uint32_t)(d + d2) << 7;
++    t->sync_q8 = (psum(t, e3 + SYNC_OFF, SYNC_PAIRS) << 8) / SYNC_PAIRS;
++    t->blank_q8 = (psum(t, e3 + BLANK_OFF, BLANK_PAIRS) << 8) / BLANK_PAIRS;
++    return true;
++}
++
++void vc_tracker_init(vc_tracker_t *t, const vc_source_t *src, const vc_config_t *cfg)
++{
++    memset(t, 0, sizeof(*t));
++    t->cfg = *cfg;
++    if (t->cfg.avg < 1) t->cfg.avg = 1;
++    if (t->cfg.avg > 8) t->cfg.avg = 8;
++    t->src = src;
++    t->row_cost = 2u * LINE_MAX;   /* pessimistic until measured */
++}
++
++static int unlock(vc_tracker_t *t, int err)
++{
++    t->locked = false;
++    t->in_field = false;
++    if (err == VC_ERR_OVERRUN) ++t->n.overruns;
++    if (err == VC_ERR_LOST) ++t->n.lost;
++    return err;
++}
++
++unsigned vc_height(const vc_tracker_t *t)
++{
++    return t->std == VC_STD_PAL ? t->cfg.height_pal : t->std == VC_STD_NTSC ? t->cfg.height_ntsc : 0u;
++}
++
++int vc_next_line(vc_tracker_t *t)
++{
++    const vc_source_t *src = t->src;
++    if (!t->locked) {
++        uint32_t back = src->safe_bytes / 4u;
++        if (back > 8192u) back = 8192u;
++        if (!acquire(t, src->write_pos(src->ctx) - back)) return VC_ERR_NO_HSYNC;
++        t->locked = true;
++        t->in_field = false;
++        t->broad = t->misses = 0;
++        ++t->n.locks;
++    }
++
++    /* Caller was away (other tasks, USB): coast whole lines to recent data. */
++    uint32_t lag = src->write_pos(src->ctx) - (t->edge + (t->period_q8 >> 8));
++    if ((int32_t)lag > (int32_t)(src->safe_bytes - 3u * LINE_MAX)) {
++        uint32_t lines = (lag - src->safe_bytes / 2u) / (t->period_q8 >> 8) + 1u;
++        if (lines > MAX_COAST) return unlock(t, VC_ERR_OVERRUN);
++        int32_t skip = t->frac_q8 + (int32_t)(lines * t->period_q8);   /* < 2^31 for MAX_COAST */
++        t->edge += (uint32_t)(skip >> 8);
++        t->frac_q8 = skip & 255;
++        t->line_in_field += lines;
++        t->n.coasted += lines;
++    }
++    int32_t rel = t->frac_q8 + (int32_t)t->period_q8;     /* Q8, from the last edge */
++    uint32_t pred = (t->edge + (uint32_t)(rel >> 8)) & ~1u;
++    uint32_t oldest = pred - 2u * (TRACK_HALF + EDGE_L) - 2u;
++    int err = need(t, pred + 2u * (TRACK_HALF + EDGE_L) + 2u, oldest);
++    if (err) return unlock(t, err);
++
++    int32_t strength;
++    uint32_t e = edge_find(t, pred, TRACK_HALF, t->blank_q8 >> 8, &strength);
++    int32_t depth = t->blank_q8 - t->sync_q8;
++    /* Trust an edge at half the expected step (EDGE_L pairs x depth). */
++    if (depth > 256 && strength * 512 > EDGE_L * depth) {
++        int32_t err_q8 = (int32_t)(e - t->edge) * 256 - rel;
++        rel += err_q8 / 2;
++        int32_t np = (int32_t)t->period_q8 + err_q8 / 32;
++        t->period_q8 = np < (int32_t)PERIOD_MIN ? PERIOD_MIN : np > (int32_t)PERIOD_MAX ? PERIOD_MAX : (uint32_t)np;
++        t->misses = 0;
++    } else {
++        ++t->n.edge_misses;
++        if (++t->misses > MAX_MISSES) return unlock(t, VC_ERR_LOST);
++    }
++    t->edge += (uint32_t)(rel >> 8);
++    t->frac_q8 = rel & 255;
++    t->at = t->edge & ~1u;
++    ++t->n.lines;
++
++    /* Vertical: a broad pulse covers 15..18 us of the line. */
++    if ((err = need(t, t->at + MID_OFF + 2u * MID_PAIRS, oldest)) != 0) return unlock(t, err);
++    int32_t mid_q8 = (psum(t, t->at + MID_OFF, MID_PAIRS) << 8) / MID_PAIRS;
++    if (mid_q8 < t->sync_q8 + depth / 2) {
++        ++t->broad;
++        return VC_NO_ROW;
++    }
++    /* Normal or equalising line: track the levels (IIR 1/8). */
++    int32_t s = (psum(t, t->at + SYNC_OFF, SYNC_PAIRS) << 8) / SYNC_PAIRS;
++    int32_t b = (psum(t, t->at + BLANK_OFF, BLANK_PAIRS) << 8) / BLANK_PAIRS;
++    t->sync_q8 += (s - t->sync_q8) / 8;
++    t->blank_q8 += (b - t->blank_q8) / 8;
++
++    if (t->broad >= 2 && t->broad <= 4) {
++        t->broad_lines = (uint8_t)t->broad;
++        t->std = t->period_q8 < PERIOD_SPLIT ? VC_STD_NTSC : VC_STD_PAL;
++        t->in_field = true;
++        t->line_in_field = 0;
++        ++t->n.fields;
++    } else {
++        ++t->line_in_field;
++    }
++    t->broad = 0;
++    if (!t->in_field) return VC_NO_ROW;
++    uint32_t skip = t->std == VC_STD_PAL ? t->cfg.skip_pal : t->cfg.skip_ntsc;
++    uint32_t row = t->line_in_field - skip;
++    return t->line_in_field >= skip && row < vc_height(t) ? (int)row : VC_NO_ROW;
++}
++
++bool vc_row_fits(const vc_tracker_t *t, uint32_t at)
++{
++    const vc_source_t *s = t->src;
++    /* + one 4092-byte GDMA step: write_pos is only known per descriptor. */
++    return s->write_pos(s->ctx) - at + t->row_cost + LINE_MAX + 4096u <= s->safe_bytes;
++}
++
++int vc_demod_row(vc_tracker_t *t, uint32_t at, uint8_t *dst)
++{
++    const vc_source_t *src = t->src;
++    bool pal = t->std == VC_STD_PAL;
++    uint32_t act_off = pal ? 420u : 376u, act_len = pal ? 2080u : 2104u;
++    uint32_t start = at + act_off;
++    int avg = t->cfg.avg;
++    uint32_t w0 = src->write_pos(src->ctx);
++    int err = need(t, start + act_len + 2u * (uint32_t)avg, at);
++    if (err) return unlock(t, err);
++    uint32_t step_q8 = (act_len << 8) / t->cfg.width;
++    /* pixel = (level - blank) * 102 / (blank - sync): sync depth is 40 IRE, 255 = 100 IRE */
++    int32_t dq = t->blank_q8 - t->sync_q8;
++    if (dq < 64) dq = 64;
++    int32_t mult = (102 << 16) / (dq * avg);
++    int32_t off = t->blank_q8 * avg;
++    const uint8_t *r = src->ring;
++    const uint32_t m = src->mask;
++    uint32_t x_q8 = 0;
++    for (unsigned x = 0; x < t->cfg.width; ++x, x_q8 += step_q8) {
++        uint32_t p = (start + (x_q8 >> 8)) & ~1u;
++        int32_t s = 0;
++        for (int k = 0; k < avg; ++k, p += 2u) s += pair_step(r, m, p);
++        int32_t v = ((s * 256 - off) * mult) >> 16;
++        dst[x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++        if ((x & 63u) == 63u && src->poll) src->poll(src->ctx);
++    }
++    vc_lookups += (uint32_t)avg * t->cfg.width;
++    /* The data must still be there after reading it. */
++    uint32_t w1 = src->write_pos(src->ctx);
++    if (w1 - at > src->safe_bytes) return unlock(t, VC_ERR_OVERRUN);
++    /* write_pos moves per descriptor: the average of the steps is unbiased. */
++    t->row_cost = (t->row_cost * 7u + (w1 - w0) + 4u) / 8u;
++    ++t->n.rows;
++    return 0;
++}
+diff --git a/main/vidcap.h b/main/vidcap.h
+new file mode 100644
+index 0000000..300c80c
+--- /dev/null
++++ b/main/vidcap.h
+@@ -0,0 +1,120 @@
++/* vidcap: greyscale video rows from the C5VRX raw IQ ring, with the CPU.
++ *
++ * The C5VRX realtime path (PARLIO RX -> ring -> BitScrambler U85Q -> DAC)
++ * is untouched; this only reads the 40 MS/s raw ring behind the DMA.
++ * Raw byte = I (signed 4 bit, high nibble) | Q (signed 4 bit, low nibble).
++ *
++ * Demodulator: each aligned sample pair (A = even byte, B = odd byte) gives
++ * the phase step phase(B) - phase(A) over 25 ns, from a 256-entry phase
++ * table. Steps inside pairs have independent quantisation noise, so their
++ * sum averages; steps across pairs would only telescope. Only pairs needed
++ * for sync tracking and the requested rows are read, so the cost is per
++ * output pixel, not per 40 MS/s sample.
++ *
++ * Use: vc_tracker_init(), then call vc_next_line() once per video line; it
++ * returns the output row of that line (or VC_NO_ROW), and vc_demod_row()
++ * may then demodulate that row. The tracker locks, finds the field start,
++ * and coasts over gaps when the caller was away (other tasks, USB).
++ *
++ * Portable C: no ESP-IDF headers; the same file builds in the host test. */
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    const uint8_t *ring;          /* raw IQ ring, power-of-two size */
++    uint32_t mask;                /* ring size - 1 */
++    uint32_t safe_bytes;          /* max lag behind write_pos before data may be overwritten */
++    /* Absolute count of completed bytes (wraps at 2^32). Byte at absolute
++     * position p lives at ring[p & mask]. Called in a spin loop. */
++    uint32_t (*write_pos)(void *ctx);
++    /* Called while spinning for data; return false to give up (stalled
++     * transport, menu open, ...). */
++    bool (*idle)(void *ctx);
++    /* Optional: called every 64 pixels while demodulating (feed a FIFO). */
++    void (*poll)(void *ctx);
++    void *ctx;
++} vc_source_t;
++
++typedef enum { VC_STD_UNKNOWN = 0, VC_STD_PAL = 1, VC_STD_NTSC = 2 } vc_std_t;
++
++typedef struct {
++    uint16_t width;               /* output pixels per line */
++    uint16_t height_pal;          /* output rows per field */
++    uint16_t height_ntsc;
++    uint8_t  skip_pal;            /* lines after the last broad-pulse line before row 0 */
++    uint8_t  skip_ntsc;
++    uint8_t  avg;                 /* sample pairs summed per pixel (1..8) */
++} vc_config_t;
++
++typedef struct {
++    uint32_t lines;               /* lines tracked */
++    uint32_t edge_misses;         /* lines whose sync edge was not trusted */
++    uint32_t coasted;             /* lines skipped because the caller fell behind */
++    uint32_t fields;              /* field starts found */
++    uint32_t locks;               /* successful acquisitions */
++    uint32_t lost;                /* lock losses */
++    uint32_t overruns;            /* DMA lapped the reader */
++    uint32_t rows;                /* rows demodulated */
++} vc_counters_t;
++
++enum {
++    VC_NO_ROW = -100,             /* line tracked; not a picture row */
++    VC_ERR_NO_HSYNC = -1,         /* no periodic sync found (no signal?) */
++    VC_ERR_OVERRUN = -3,          /* the DMA lapped the reader; relocking */
++    VC_ERR_LOST = -4,             /* too many missed edges; relocking */
++    VC_ERR_STALLED = -5,          /* source idle() gave up */
++};
++
++typedef struct {
++    vc_config_t cfg;
++    const vc_source_t *src;
++    bool locked;
++    uint32_t edge;                /* last sync edge, absolute */
++    int32_t frac_q8;              /* fraction of a sample beyond edge */
++    uint32_t period_q8;           /* line period, samples * 256 */
++    uint32_t at;                  /* edge rounded to a pair: this line's origin */
++    int32_t sync_q8, blank_q8;    /* demod levels, phase steps per pair * 256 */
++    vc_std_t std;                 /* from the line period; valid once a field was found */
++    bool in_field;                /* line_in_field is meaningful */
++    unsigned broad, misses;
++    uint32_t line_in_field;       /* lines since the last broad-pulse line */
++    uint32_t row_cost;            /* DMA bytes that arrive while one row is demodulated */
++    uint8_t broad_lines;          /* PAL: 3 = first field, 2 = second */
++    vc_counters_t n;
++} vc_tracker_t;
++
++void vc_default_config(vc_config_t *cfg);
++
++/* Builds the phase tables (static, 512 bytes). Call once before use. */
++void vc_init(void);
++
++void vc_tracker_init(vc_tracker_t *t, const vc_source_t *src, const vc_config_t *cfg);
++
++/* Track the next line. Returns its output row (0 .. vc_height()-1),
++ * VC_NO_ROW, or a VC_ERR_* (the tracker then relocks on the next call). */
++int vc_next_line(vc_tracker_t *t);
++
++/* Rows per field for the current standard (0 before the first field). */
++unsigned vc_height(const vc_tracker_t *t);
++
++/* Whether the line at `at` (t->at after vc_next_line() returned its row)
++ * can be demodulated now without the DMA lapping the reader (depends on how
++ * far behind the caller is and on the measured CPU cost). */
++bool vc_row_fits(const vc_tracker_t *t, uint32_t at);
++
++/* Demodulate the line at `at` into dst (width bytes, 0 = blanking level,
++ * 255 = 100 IRE). Best called one line later, when the line is complete:
++ * otherwise this waits for it. Returns 0 or a VC_ERR_*. */
++int vc_demod_row(vc_tracker_t *t, uint32_t at, uint8_t *dst);
++
++/* Pair lookups since boot (CPU cost; the host test clocks the DMA by it). */
++extern volatile uint32_t vc_lookups;
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/main/vstream.c b/main/vstream.c
+new file mode 100644
+index 0000000..71b6dd6
+--- /dev/null
++++ b/main/vstream.c
+@@ -0,0 +1,148 @@
++/* vstream: vidcap rows -> packets -> non-blocking sink. See vstream.h. */
++#include "vstream.h"
++#include <string.h>
++
++static unsigned max_height(const vc_config_t *cfg)
++{
++    return cfg->height_pal > cfg->height_ntsc ? cfg->height_pal : cfg->height_ntsc;
++}
++
++size_t vs_memory(const vc_config_t *cfg, unsigned slots)
++{
++    return max_height(cfg) + (size_t)slots * (VS_HEADER + cfg->width + 2u);
++}
++
++uint16_t vs_crc16(const uint8_t *p, size_t n)
++{
++    uint16_t crc = 0xFFFFu;
++    while (n--) {
++        crc ^= (uint16_t)(*p++ << 8);
++        for (int k = 0; k < 8; ++k) crc = (uint16_t)(crc & 0x8000u ? (crc << 1) ^ 0x1021u : (unsigned)crc << 1);
++    }
++    return crc;
++}
++
++/* Waiting for the DMA or demodulating: keep the sink busy meanwhile. */
++static bool idle_pump(void *ctx)
++{
++    vs_t *s = ctx;
++    vs_pump(s);
++    return s->outer->idle(s->outer->ctx);
++}
++
++static void poll_pump(void *ctx)
++{
++    vs_t *s = ctx;
++    vs_pump(s);
++    if (s->outer->poll) s->outer->poll(s->outer->ctx);
++}
++
++static uint32_t outer_write_pos(void *ctx)
++{
++    vs_t *s = ctx;
++    return s->outer->write_pos(s->outer->ctx);
++}
++
++void vs_init(vs_t *s, const vc_source_t *src, const vc_config_t *cfg, vs_sink_t sink,
++             bool four_bit, void *mem, unsigned slots)
++{
++    memset(s, 0, sizeof(*s));
++    s->outer = src;
++    s->src = *src;
++    s->src.write_pos = outer_write_pos;
++    s->src.idle = idle_pump;
++    s->src.poll = poll_pump;
++    s->src.ctx = s;
++    vc_tracker_init(&s->trk, &s->src, cfg);
++    s->sink = sink;
++    s->four_bit = four_bit;
++    s->done = mem;
++    memset(s->done, 0, max_height(cfg));
++    s->queue = (uint8_t *)mem + max_height(cfg);
++    s->slots = slots;
++    s->slot_bytes = VS_HEADER + cfg->width + 2u;
++    s->pending_row = -1;
++}
++
++static void new_frame(vs_t *s)
++{
++    memset(s->done, 0, max_height(&s->trk.cfg));
++    s->done_rows = 0;
++    ++s->frame_seq;
++}
++
++void vs_pump(vs_t *s)
++{
++    while (s->count) {
++        uint8_t *slot = s->queue + (size_t)s->head * s->slot_bytes;
++        size_t len = VS_HEADER + (size_t)(slot[6] | slot[7] << 8) / (s->four_bit ? 2u : 1u) + 2u;
++        size_t n = s->sink.write(s->sink.ctx, slot + s->head_sent, len - s->head_sent);
++        s->head_sent += n;
++        s->bytes += (uint32_t)n;
++        if (s->head_sent < len) return;          /* sink full */
++        s->head_sent = 0;
++        s->head = (s->head + 1u) % s->slots;
++        --s->count;
++        ++s->packets;
++    }
++}
++
++static void queue_row(vs_t *s, int row, uint32_t at)
++{
++    uint8_t *slot = s->queue + (size_t)((s->head + s->count) % s->slots) * s->slot_bytes;
++    uint8_t *pix = slot + VS_HEADER;
++    if (vc_demod_row(&s->trk, at, pix) != 0) return;
++    unsigned w = s->trk.cfg.width, h = vc_height(&s->trk);
++    if (s->on_row) s->on_row(s->on_row_ctx, row, at, pix);
++    size_t payload = w;
++    if (s->four_bit) {
++        /* Round to 16 levels; the demodulator noise (~18/255) dithers it. */
++        for (unsigned x = 0; x + 1u < w; x += 2u) {
++            unsigned a = (pix[x] + 8u) >> 4, b = (pix[x + 1u] + 8u) >> 4;
++            pix[x / 2u] = (uint8_t)((a > 15u ? 15u : a) << 4 | (b > 15u ? 15u : b));
++        }
++        payload = w / 2u;
++    }
++    slot[0] = VS_MAGIC0;
++    slot[1] = VS_MAGIC1;
++    slot[2] = (uint8_t)((s->four_bit ? VS_FLAG_4BIT : 0u) | (s->trk.std == VC_STD_PAL ? VS_FLAG_PAL : 0u));
++    slot[3] = s->frame_seq;
++    slot[4] = (uint8_t)row;
++    slot[5] = (uint8_t)(row >> 8);
++    slot[6] = (uint8_t)w;
++    slot[7] = (uint8_t)(w >> 8);
++    slot[8] = (uint8_t)h;
++    slot[9] = (uint8_t)(h >> 8);
++    uint16_t crc = vs_crc16(slot + 2, VS_HEADER - 2u + payload);
++    slot[VS_HEADER + payload] = (uint8_t)crc;
++    slot[VS_HEADER + payload + 1u] = (uint8_t)(crc >> 8);
++    ++s->count;
++    s->done[row] = 1;
++    if (++s->done_rows >= h) {
++        new_frame(s);
++        ++s->frames;
++    }
++}
++
++int vs_step(vs_t *s)
++{
++    int r = vc_next_line(&s->trk);
++    /* The previous line is complete now that this line's edge was found. */
++    int p = s->pending_row;
++    s->pending_row = -1;
++    if (p >= 0 && r != VC_ERR_OVERRUN && r != VC_ERR_STALLED && !s->done[p] && s->count < s->slots &&
++        vc_row_fits(&s->trk, s->pending_at))
++        queue_row(s, p, s->pending_at);
++    if (r >= 0) {
++        if (s->trk.std != s->std) {              /* PAL <-> NTSC: start over */
++            s->std = s->trk.std;
++            new_frame(s);
++        }
++        if (!s->done[r] && s->count < s->slots) {
++            s->pending_row = r;
++            s->pending_at = s->trk.at;
++        }
++    }
++    vs_pump(s);
++    return r;
++}
+diff --git a/main/vstream.h b/main/vstream.h
+new file mode 100644
+index 0000000..d10c2b8
+--- /dev/null
++++ b/main/vstream.h
+@@ -0,0 +1,79 @@
++/* vstream: vidcap rows -> packets -> a non-blocking byte sink (USB FIFO).
++ *
++ * One loop does everything on the single C5 core: vs_step() tracks one
++ * video line, demodulates that line's row when the packet queue has room
++ * and the row is still missing from the current frame, and pushes queued
++ * bytes into the sink. The sink's speed therefore sets the frame rate;
++ * rows a slow sink cannot take are simply picked up in later fields.
++ *
++ * Packet (little endian), one per row:
++ *   0  u8  0xC5, u8 0x56            magic
++ *   2  u8  flags: bit0 4-bit pixels (two per byte, high nibble first),
++ *              bit1 PAL (else NTSC)
++ *   3  u8  frame sequence (increments when every row was sent once)
++ *   4  u16 row   6 u16 width   8 u16 height
++ *   10 payload: width bytes (8-bit) or width/2 bytes (4-bit)
++ *   .. u16 CRC-16/CCITT-FALSE over bytes 2 .. end of payload
++ * Console text from other tasks may appear between packets; receivers
++ * resynchronise on the magic and drop packets whose CRC fails. */
++#pragma once
++#include <stddef.h>
++#include "vidcap.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define VS_MAGIC0 0xC5u
++#define VS_MAGIC1 0x56u
++#define VS_HEADER 10u
++#define VS_FLAG_4BIT 1u
++#define VS_FLAG_PAL 2u
++
++typedef struct {
++    /* Non-blocking: accept up to len bytes, return how many were taken. */
++    size_t (*write)(void *ctx, const uint8_t *buf, size_t len);
++    void *ctx;
++} vs_sink_t;
++
++typedef struct {
++    vc_tracker_t trk;
++    vc_source_t src;              /* caller's source, idle/poll also feed the sink */
++    const vc_source_t *outer;
++    vs_sink_t sink;
++    bool four_bit;
++    uint8_t frame_seq;
++    vc_std_t std;                 /* standard of the frame being filled */
++    uint8_t *done;                /* per row: sent in this frame */
++    unsigned done_rows;
++    uint8_t *queue;               /* slots of slot_bytes */
++    unsigned slots, slot_bytes, head, count;
++    size_t head_sent;
++    int pending_row;              /* row of the previous line, demodulated one line later */
++    uint32_t pending_at;
++    uint32_t frames, packets, bytes;
++    /* Test hook (NULL in firmware): every queued row as 8-bit pixels. */
++    void (*on_row)(void *ctx, int row, uint32_t edge, const uint8_t *pix);
++    void *on_row_ctx;
++} vs_t;
++
++/* Memory needed for a configuration with `slots` queued rows. */
++size_t vs_memory(const vc_config_t *cfg, unsigned slots);
++
++/* mem: vs_memory() bytes, any alignment, owned by the caller. */
++void vs_init(vs_t *s, const vc_source_t *src, const vc_config_t *cfg, vs_sink_t sink,
++             bool four_bit, void *mem, unsigned slots);
++
++/* Track one line, maybe queue its row, push bytes. Returns the
++ * vc_next_line() result (row, VC_NO_ROW or VC_ERR_*); on an error the caller
++ * should yield briefly (no signal, transport stopped). */
++int vs_step(vs_t *s);
++
++/* Push queued bytes only (e.g. while no signal). */
++void vs_pump(vs_t *s);
++
++uint16_t vs_crc16(const uint8_t *p, size_t n);
++
++#ifdef __cplusplus
++}
++#endif
