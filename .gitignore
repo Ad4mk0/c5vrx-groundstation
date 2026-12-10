@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# build artifacts
+build/
+*.o
+*.a
+sim/host_stream
+
+# host runtime
+captured_*.png
+*.stream
+
+# editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
