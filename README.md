@@ -5,14 +5,12 @@ Lightweight groundstation for the **XIAO ESP32-C5** running stock
 drive the receiver, view the stream through an MS2106-class USB-AV dongle,
 and run the on-board DAC self-test. Linux + macOS.
 
+![C5VRX groundstation schematic](docs/schematic.png)
+
 ```
-┌──────────────┐  CVBS   ┌───────────────┐  USB   ┌──────────────┐
-│ XIAO ESP32-C5├────────►│ MS2106 AV→USB ├───────►│ /dev/video4  │──► ffplay
-│   C5VRX FW   │ resistor│    dongle     │ UVC    │ (yuyv 720×…) │
-└──────┬───────┘   DAC   └───────────────┘        └──────────────┘
-       │ USB-C
-       ▼  (CDC-ACM /dev/ttyACM0)
-  c5vrx-tui  ◄── status, band/channel, scan, DAC self-test
+XIAO ESP32-C5 ──USB-C──► host (c5vrx-tui on /dev/ttyACM0)
+       │
+       └──CVBS──► MS2106 dongle ──USB──► /dev/video4 ──► ffplay
 ```
 
 The 5.8 GHz radio runs entirely on the C5 (Wi-Fi PHY used as an FPV
@@ -37,6 +35,9 @@ blanking + luma, no chroma subcarrier.
 | 1 | 5.8 GHz antenna + U.FL pigtail | on the XIAO's connector |
 
 ### Wiring
+
+Full schematic: [`docs/schematic.png`](docs/schematic.png) (reproduce it
+with `python3 docs/make_schematic.py`).
 
 The six GPIOs D4…D9 form a 6-bit binary-weighted DAC. Each pin connects
 through its own series resistor to a common summing node, which also
