@@ -92,7 +92,7 @@ def find_video_device() -> Optional[str]:
                 ["ffmpeg", "-hide_banner", "-f", "avfoundation",
                  "-list_devices", "true", "-i", ""],
                 capture_output=True, text=True, timeout=3)
-            m = re.search(r"\[(\d+)\].*(?:MacroSilicon|MS210|USB.*Capture|UVC)",
+            m = re.search(r"\[(\d+)\].*(?:MacroSilicon|MS210|USB.*Capture|UVC|uid:0x[0-9a-f]*534d0021)",
                           r.stderr, re.IGNORECASE)
             if m:
                 return m.group(1)
