@@ -130,7 +130,7 @@ ax.text(PIN_X - 0.45, 3.8, "GND", ha="right", va="center",
 # GND wire exits to the right and runs under everything to dongle's G pad
 GND_Y = 3.8
 wire(PIN_X + 0.15, GND_Y, 20.0, GND_Y, color=GND_C, lw=1.4)
-ax.text((PIN_X + 20.0)/2, GND_Y - 0.35, "GND return", ha="center", va="top",
+ax.text(9.0, GND_Y - 0.2, "GND return", ha="center", va="top",
         fontsize=9, color=MUTED, style="italic")
 
 # ---- vertical summing bus (extends above D9 so take-off has a clear row) ----
@@ -159,7 +159,7 @@ gnd(SUM_X, LOAD_BOT - 0.4)
 
 # ---- MS2106 dongle (right) ----
 DONG_X, DONG_Y, DONG_W, DONG_H = 20.0, 2.5, 3.5, 12.0
-block(DONG_X, DONG_Y, DONG_W, DONG_H, "MS2106 AV→USB")
+block(DONG_X, DONG_Y, DONG_W, DONG_H, "MS2106")
 ax.text(DONG_X + DONG_W/2, DONG_Y + 1.1, "generic capture",
         ha="center", va="top", fontsize=9, color=MUTED)
 ax.text(DONG_X + DONG_W/2, DONG_Y + 0.65, "dongle · 534d:0021",
@@ -198,7 +198,7 @@ ax.text(DONG_X + DONG_W + 0.3, USB_Y - 0.9, "→ /dev/video4",
 ax.text(12.0, 15.3, "C5VRX groundstation — resistor-DAC CVBS → MS2106 dongle",
         ha="center", va="bottom", fontsize=13.5, fontweight="bold", color=FG)
 ax.text(12.0, 15.0,
-        "6-bit binary-weighted DAC on D4…D9  ·  200 Ω load  ·  monochrome composite video",
+        "6-bit binary-weighted DAC on D4…D9  ·  200 Ω load  ·  composite video, colour passes through",
         ha="center", va="top", fontsize=10, color=MUTED, style="italic")
 
 # ---- expected levels caption below chart ----
@@ -217,7 +217,7 @@ for i, t in enumerate(levels):
             ha="left", va="center", fontsize=9, color=MUTED,
             family="DejaVu Sans Mono")
 
-out = "/home/adam/Documents/drones/esp32c5/docs/schematic.png"
+out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schematic.png")
 os.makedirs(os.path.dirname(out), exist_ok=True)
 fig.savefig(out, dpi=180, bbox_inches="tight", facecolor=BG)
 print("wrote", out)
