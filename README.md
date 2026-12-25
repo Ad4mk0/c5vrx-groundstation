@@ -19,8 +19,9 @@ receiver, U85Q demod in the BitScrambler, composite video out of a
 serial telemetry, drive the console, and surface the dongle as a normal
 V4L2 / AVFoundation device.
 
-Output is **monochrome by design** — the stock firmware emits sync +
-blanking + luma, no chroma subcarrier.
+Video is **colour** when the camera and VTX send colour: the firmware passes
+the original colour burst through and the dongle decodes it. Only the
+receiver's own on-screen menu and test pattern are black and white.
 
 ## Hardware
 
@@ -54,7 +55,7 @@ carries the 200 Ω load to GND. The summing node is the CVBS signal.
 | GND | — | 200 Ω load |
 
 Summing node → MS2106 dongle **AV** pad; C5 GND → dongle **G** pad.
-The dongle's 5 V / A2 / D pads are not used for monochrome video.
+The dongle's 5 V / A2 / D pads are not used.
 
 Expected levels at the summing node, verified on the bench:
 
@@ -149,9 +150,8 @@ against the expected-mV table above. The whole walk takes ~15 s.
   port ever wedges (opens but reads zero bytes after many reconnects),
   unplug + replug USB *and* press the C5's **RST** button; a port reopen
   alone won't recover it.
-- **Monochrome only.** Colour would need a chroma subcarrier the stock
-  firmware doesn't generate; that's a firmware change, not a groundstation
-  one.
+- **The menu is black and white.** That is normal and says nothing about
+  the camera picture, which can be colour.
 
 ## Layout
 

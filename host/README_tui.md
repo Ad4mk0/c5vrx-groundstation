@@ -46,6 +46,6 @@ single-char firmware command the on-board `?` help lists.
   The TUI mitigates this: press `Start video` AFTER the receiver is actually
   locked on a transmitter, or open the on-screen menu (via `Z`/DAC-test) first
   so the DAC is actively driving sync.
-- Stock C5VRX output is monochrome by design (no chroma subcarrier).
+- Camera video can be colour; only the C5VRX menu is black and white.
 - The ESP32-C5 USB Serial/JTAG has no DTR/RTS; opening and closing the port
   from this TUI does NOT reset the board.
